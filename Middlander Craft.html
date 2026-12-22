@@ -6454,24 +6454,27 @@
 
         const asyncQueue = [];
         let asyncDrainScheduled = false;
+        let asyncDrainTimer = 0;
+        const providerSessionGen = window.__mcSessionGen || 0;
 
         function scheduleAsyncDrain() {
           activeAsyncQueueLen = asyncQueue.length;
-          if (asyncDrainScheduled || ramGuardHardHalted) return;
+          if (asyncDrainScheduled || ramGuardHardHalted || window.__mcGameStopped || (window.__mcSessionGen || 0) !== providerSessionGen) return;
           asyncDrainScheduled = true;
           const delayMs = memoryPressureLevel >= 2 ? 32 : memoryPressureLevel === 1 ? 16 : 8;
-          setTimeout(drainAsyncQueue, delayMs);
+          asyncDrainTimer = setTimeout(drainAsyncQueue, delayMs);
         }
 
         function drainAsyncQueue() {
           asyncDrainScheduled = false;
-          if (ramGuardHardHalted) {
+          asyncDrainTimer = 0;
+          if (ramGuardHardHalted || window.__mcGameStopped || (window.__mcSessionGen || 0) !== providerSessionGen) {
             asyncQueue.length = 0;
             activeAsyncQueueLen = 0;
             return;
           }
           checkStrictRamBudget(perf);
-          if (ramGuardHardHalted) {
+          if (ramGuardHardHalted || window.__mcGameStopped || (window.__mcSessionGen || 0) !== providerSessionGen) {
             asyncQueue.length = 0;
             activeAsyncQueueLen = 0;
             return;
@@ -6481,6 +6484,11 @@
           const start = performance.now();
           let ran = 0;
           while (asyncQueue.length > 0 && ran < maxChunkItems && (performance.now() - start) < sliceBudgetMs) {
+            if (window.__mcGameStopped || (window.__mcSessionGen || 0) !== providerSessionGen) {
+              asyncQueue.length = 0;
+              activeAsyncQueueLen = 0;
+              return;
+            }
             const fn = asyncQueue.shift();
             ran++;
             try {
@@ -6495,16 +6503,22 @@
             }
           }
           activeAsyncQueueLen = asyncQueue.length;
-          if (asyncQueue.length > 0 && !ramGuardHardHalted) {
+          if (asyncQueue.length > 0 && !ramGuardHardHalted && !window.__mcGameStopped && (window.__mcSessionGen || 0) === providerSessionGen) {
             scheduleAsyncDrain();
           }
         }
 
         const teavmAsync = {
           offer: (fn) => {
-            if (ramGuardHardHalted) return;
+            if (ramGuardHardHalted || window.__mcGameStopped || (window.__mcSessionGen || 0) !== providerSessionGen) return;
             asyncQueue.push(fn);
             scheduleAsyncDrain();
+          },
+          _cancelAll: () => {
+            if (asyncDrainTimer) { clearTimeout(asyncDrainTimer); asyncDrainTimer = 0; }
+            asyncDrainScheduled = false;
+            asyncQueue.length = 0;
+            activeAsyncQueueLen = 0;
           }
         };
 
@@ -6522,8 +6536,22 @@
         const teavmCore = {
           takeStackTrace: () => new Error().stack || "",
           decorateException: (ex) => ex,
-          createWeakRef: (obj) => (typeof WeakRef !== "undefined" && obj && (typeof obj === "object" || typeof obj === "function")) ? new WeakRef(obj) : { deref: () => obj },
-          deref: (ref) => (ref && typeof ref.deref === "function") ? ref.deref() : ref
+          createWeakRef: (obj) => {
+            if (obj === null || obj === undefined) return { deref: () => null };
+            if (typeof WeakRef !== "undefined" && (typeof obj === "object" || typeof obj === "function")) {
+              try { return new WeakRef(obj); } catch (_) {}
+            }
+            return { deref: () => obj };
+          },
+          deref: (ref) => {
+            if (!ref) return null;
+            try {
+              const v = (typeof ref.deref === "function") ? ref.deref() : ref;
+              return v === undefined ? null : v;
+            } catch (_) {
+              return null;
+            }
+          }
         };
 
         return { teavmJso, teavmMath: Math, teavmDate, teavmMemory, teavmAsync, teavmConsole, teavm: teavmCore };
@@ -7203,6 +7231,43 @@
             }
             const existing = importObj[imp.module][imp.name];
             if (existing !== undefined) {
+              if (imp.kind === "function" && typeof existing === "function") {
+                if (imp.name === "createWeakRef" || imp.name === "weakRef") {
+                  const origCreateWeakRef = existing;
+                  importObj[imp.module][imp.name] = function guardedCreateWeakRef(target, ...rest) {
+                    if (target === null || target === undefined) {
+                      return { deref: () => null };
+                    }
+                    if (typeof target !== "object" && typeof target !== "function") {
+                      return { deref: () => target };
+                    }
+                    try {
+                      return origCreateWeakRef.call(this, target, ...rest);
+                    } catch (_) {
+                      return { deref: () => target };
+                    }
+                  };
+                } else if (imp.name === "deref") {
+                  const origDeref = existing;
+                  importObj[imp.module][imp.name] = function guardedDeref(ref, ...rest) {
+                    if (!ref) return null;
+                    if (typeof ref.deref === "function") {
+                      try {
+                        const val = ref.deref();
+                        return val === undefined ? null : val;
+                      } catch (_) {
+                        return null;
+                      }
+                    }
+                    try {
+                      const val = origDeref.call(this, ref, ...rest);
+                      return val === undefined ? null : val;
+                    } catch (_) {
+                      return null;
+                    }
+                  };
+                }
+              }
               boundCount++;
               continue;
             }
@@ -7409,26 +7474,55 @@
       }
 
       // 9. Clean Quit / Restart Lifecycle + Launch Minecraft 1.20.1
-      function releaseTrackedWebGlResources() {
+      function resetGameCanvasElement() {
+        const oldCanvas = document.getElementById("canvas");
+        if (!oldCanvas || !oldCanvas.parentNode) return oldCanvas;
+        const fresh = oldCanvas.cloneNode(false);
+        fresh.width = 0;
+        fresh.height = 0;
+        oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+        return fresh;
+      }
+
+      function releaseTrackedWebGlResources(replaceCanvas = true) {
         const gl = window.__mc_gl;
         const objs = window.__mc_gl_objs;
-        if (gl && objs) {
+        if (gl) {
           try {
-            Object.values(objs.textures || {}).forEach(t => { try { gl.deleteTexture(t); } catch (_) {} });
-            Object.values(objs.buffers || {}).forEach(b => { try { gl.deleteBuffer(b); } catch (_) {} });
-            Object.values(objs.vaos || {}).forEach(v => { try { gl.deleteVertexArray(v); } catch (_) {} });
-            Object.values(objs.fbos || {}).forEach(f => { try { gl.deleteFramebuffer(f); } catch (_) {} });
-            Object.values(objs.shaders || {}).forEach(s => { try { gl.deleteShader(s); } catch (_) {} });
-            Object.values(objs.programs || {}).forEach(p => { try { gl.deleteProgram(p); } catch (_) {} });
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.clearColor(0.05, 0.07, 0.11, 1.0);
-            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            if (objs) {
+              Object.values(objs.textures || {}).forEach(t => { if (t) { try { gl.deleteTexture(t); } catch (_) {} } });
+              Object.values(objs.buffers || {}).forEach(b => { if (b) { try { gl.deleteBuffer(b); } catch (_) {} } });
+              Object.values(objs.vaos || {}).forEach(v => { if (v) { try { gl.deleteVertexArray(v); } catch (_) {} } });
+              Object.values(objs.fbos || {}).forEach(f => { if (f) { try { gl.deleteFramebuffer(f); } catch (_) {} } });
+              Object.values(objs.shaders || {}).forEach(s => { if (s) { try { gl.deleteShader(s); } catch (_) {} } });
+              Object.values(objs.programs || {}).forEach(p => { if (p) { try { gl.deleteProgram(p); } catch (_) {} } });
+            }
+            if (!gl.isContextLost || !gl.isContextLost()) {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              gl.bindVertexArray(null);
+              gl.useProgram(null);
+              gl.disable(gl.SCISSOR_TEST);
+              gl.colorMask(true, true, true, true);
+              gl.depthMask(true);
+              gl.clearColor(0.05, 0.07, 0.11, 1.0);
+              gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+              gl.flush();
+              const loseExt = gl.getExtension("WEBGL_lose_context");
+              if (loseExt) loseExt.loseContext();
+            }
           } catch (_) {}
         }
         window.__mc_gl = null;
         window.__mc_gl_objs = null;
         window.__mc_gl_stats = null;
+        window.__mc_gl_tex_scratch = null;
+        window.__mc_reconcile_vao = null;
         window.__mc_gl_custom_draw = false;
+        window.__mc_gl_has_rendered = false;
+        window.__mcRenderedFrameCount = 0;
+        if (replaceCanvas) {
+          resetGameCanvasElement();
+        }
       }
 
       const stopGameBtnMain = document.getElementById("btn-stop-game");
@@ -7448,6 +7542,7 @@
         }
         teardownInFlight = true;
         try {
+          window.__mcSessionGen = ((window.__mcSessionGen | 0) + 1) | 0;
           window.__mcGameStopped = true;
           window.__mcWantPointerLock = false;
           gameSessionActive = false;
@@ -7459,8 +7554,21 @@
             } catch (_) {}
           }
           if (window.__mcRafId) {
-            cancelAnimationFrame(window.__mcRafId);
+            try { cancelAnimationFrame(window.__mcRafId); } catch (_) {}
+            try { clearTimeout(window.__mcRafId); } catch (_) {}
             window.__mcRafId = 0;
+          }
+          if (window.__mcFastTimerId) {
+            try { clearTimeout(window.__mcFastTimerId); } catch (_) {}
+            window.__mcFastTimerId = 0;
+          }
+          window.__mcPendingFastCb = null;
+          window.__mcLastFastTs = 0;
+          if (window.__mcFastChannel) {
+            try { window.__mcFastChannel.port1.onmessage = null; } catch (_) {}
+            try { window.__mcFastChannel.port1.close(); } catch (_) {}
+            try { window.__mcFastChannel.port2.close(); } catch (_) {}
+            window.__mcFastChannel = null;
           }
           if (fallbackRafId) {
             cancelAnimationFrame(fallbackRafId);
@@ -7505,6 +7613,11 @@
           try {
             if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock();
           } catch (_) {}
+          try {
+            if (window.mcNetBridge && typeof window.mcNetBridge.disconnectAll === "function") {
+              window.mcNetBridge.disconnectAll();
+            }
+          } catch (_) {}
           const flushPromise = window.mcWasmVfs.flushPendingWrites().catch(() => {});
 
           fallbackLoopStarted = false;
@@ -7514,10 +7627,16 @@
           window.__mcClientDriverReady = false;
           window.__mcTitleScreenReached = false;
           window.__mcCurrentScreen = "none";
+          window.__mcBootStage = "stopped";
           window.__mcOnCanvasResize = null;
           capturedWasmInstance = null;
           activeSharedMemoryRef = null;
-          releaseTrackedWebGlResources();
+          releaseTrackedWebGlResources(true);
+          const prevRt = document.getElementById("teavm-runtime-script");
+          if (prevRt) prevRt.remove();
+          const prevJs = document.getElementById("teavm-js-target-script");
+          if (prevJs) prevJs.remove();
+          try { window.TeaVM = undefined; } catch (_) {}
           if (!launchInFlight) {
             playBtn.disabled = false;
           }
@@ -7591,6 +7710,7 @@
           setStopButtonsEnabled(true);
         }
 
+        window.__mcSessionGen = ((window.__mcSessionGen | 0) + 1) | 0;
         ramGuardHardHalted = false;
         memoryPressureLevel = 0;
         window.__mcGameStopped = false;
@@ -7599,6 +7719,7 @@
         window.__mcCurrentScreen = "none";
         window.__mcBootStage = "pre-boot";
         window.__mc_gl_custom_draw = false;
+        window.__mc_gl_has_rendered = false;
         resetBootOverlay("Preparing Fabric 1.20.1 WasmGC bundle...");
 
         const playerName = (playerNameInput.value || "Gulo").trim();
@@ -7666,7 +7787,12 @@
             log("mc-wasm64.wasm not present in artifact; running Wasm32 (WasmGC) core.", "warn", true);
           }
 
-          const canvas = document.getElementById("canvas");
+          // Always ensure a virgin canvas element before starting WebGL2 so Play->Stop->Play never inherits a dirty/lost Chromebook ANGLE context
+          if (window.__mc_gl) {
+            releaseTrackedWebGlResources(true);
+          } else {
+            resetGameCanvasElement();
+          }
           gameSessionActive = true;
           setGameOverlayVisible(true);
 
@@ -7675,11 +7801,13 @@
             activeResizeCanvasHandler = null;
           }
           function resizeCanvas() {
+            const c = document.getElementById("canvas");
+            if (!c) return;
             const [newW, newH] = window.__mcComputeCanvasSize(perf);
-            if (canvas.width !== newW || canvas.height !== newH) {
-              canvas.width = newW;
-              canvas.height = newH;
-              if (window.__mcOnCanvasResize) window.__mcOnCanvasResize(canvas.width, canvas.height);
+            if (c.width !== newW || c.height !== newH) {
+              c.width = newW;
+              c.height = newH;
+              if (window.__mcOnCanvasResize) window.__mcOnCanvasResize(c.width, c.height);
             }
           }
           resizeCanvas();
@@ -7711,8 +7839,23 @@
               throw new Error("Missing mc.wasm-runtime.js in this instance. Upload a baked .zip containing mc.wasm-runtime.js.");
             }
 
+            // Runtime-level WeakRef / FinalizationRegistry guard so even previously baked mc.wasm-runtime.js
+            // never throws "TypeError: WeakRef: invalid target" on new WeakReference<>(null) (e.g. ModernFixFabric)
+            try {
+              let rtText = new TextDecoder("utf-8").decode(runtimeBytes);
+              if (rtText.includes("new WeakRef(") && !rtText.includes("__mcSafeWeakRefGuarded")) {
+                rtText = "/* __mcSafeWeakRefGuarded */\n" + rtText
+                  .replace(/new\s+WeakRef\s*\(([^)]+)\)/g,
+                    '((__t)=>{try{return(__t!==null&&__t!==undefined&&(typeof __t==="object"||typeof __t==="function"))?new WeakRef(__t):{deref:()=>null};}catch(_){return{deref:()=>__t??null};}})($1)')
+                  .replace(/new\s+FinalizationRegistry\s*\(/g,
+                    '((__cb)=>{const __fr=new FinalizationRegistry(__cb);return{register(__t,__h,__u){if(__t!==null&&__t!==undefined&&(typeof __t==="object"||typeof __t==="function")){try{if(__u!==undefined&&__u!==null)__fr.register(__t,__h,__u);else __fr.register(__t,__h);}catch(_){}}},unregister(__u){try{if(__u!==null&&__u!==undefined)__fr.unregister(__u);}catch(_){}}};})(');
+                runtimeBytes = new TextEncoder().encode(rtText);
+              }
+            } catch (_) {}
+
             const prevRt = document.getElementById("teavm-runtime-script");
             if (prevRt) prevRt.remove();
+            try { window.TeaVM = undefined; } catch (_) {}
             rtUrl = URL.createObjectURL(new Blob([runtimeBytes], { type: "application/javascript" }));
             runtimeBytes = null;
 
